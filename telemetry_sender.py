@@ -5,11 +5,12 @@ Sources (each optional; `--device all` runs whichever can be opened):
     bmv  Victron BMV-712 shunt        VE.Direct over USB
     bms  EG4 LL-S battery BMS         Modbus RTU over RS485 (RJ45 -> USB)
     rtd  motor PT100 on a MAX31865    SPI (spidev, CE0)
+    gps  u-blox USB GPS mouse (speed) NMEA over USB serial
     can  TPEE SEC-B175 MPPTs          CAN bus (SocketCAN) -- legacy, only
                                       with an explicit `--device can`
 
 All sources share one LoRa modem through PriorityLockedTransport:
-BMV > BMS > RTD > CAN.
+BMV > BMS > GPS > RTD > CAN.
 """
 import argparse
 import heapq
@@ -18,6 +19,11 @@ import sys
 import threading
 import time
 import traceback
+
+try:
+    from termios import error as TermiosError  # raised by pyserial on Linux
+except ImportError:
+    TermiosError = OSError
 
 # Make stdout line-buffered so logs appear immediately on Windows / piped runs.
 try:
@@ -37,6 +43,7 @@ from telemetry_packet import (
     build_batch,
     build_bms_packet,
     build_bmv_packet,
+    build_gps_packet,
     build_mppt_packet,
     build_rtd_packet,
 )
@@ -98,6 +105,13 @@ DEFAULT_RTD_DEVICE_ID = 30
 DEFAULT_RTD_HEARTBEAT_SECONDS = 10
 DEFAULT_CSV_PATH_RTD = "rtd_data.csv"
 
+# GPS (vehicle speed from a u-blox USB GPS mouse). No default port: the GPS
+# is found by its USB vendor ID.
+DEFAULT_GPS_BAUD = 9600
+DEFAULT_GPS_DEVICE_ID = 40
+DEFAULT_GPS_HEARTBEAT_SECONDS = 5
+DEFAULT_CSV_PATH_GPS = "gps_data.csv"
+
 # How often the CAN transmit thread wakes up to check for changes (seconds).
 # Pkt0 (power) is checked every tick; pkt1 (status) is throttled per-slot
 # to STATUS_MIN_INTERVAL_S — see _transmit_thread.
@@ -113,11 +127,12 @@ MAX_CAN_PACKETS_PER_FRAME = 4
 
 # send_hex priority values — lower number = served first when multiple
 # threads are waiting on PriorityLockedTransport. BMV carries the peak
-# current draw we care about most; BMS carries SOC; the RTD is one small
-# packet every few seconds; the MPPTs are the bulk of the traffic and go
-# last.
+# current draw we care about most; BMS carries SOC; the GPS is at
+# most one small packet a second; the RTD is one small packet every few
+# seconds; the MPPTs are the bulk of the traffic and go last.
 PRIORITY_BMV = 0
 PRIORITY_BMS = 5
+PRIORITY_GPS = 6
 PRIORITY_RTD = 7
 PRIORITY_CAN = 10
 
@@ -126,6 +141,15 @@ PRIORITY_CAN = 10
 BMV_SAMPLE_INTERVAL = 0.1
 BMS_SAMPLE_INTERVAL = 0.25
 RTD_SAMPLE_INTERVAL = 0.25
+GPS_SAMPLE_INTERVAL = 0.25
+
+# A cached reading older than this is not sent. Heartbeats re-send the latest
+# cached reading, so without a cutoff a device that goes quiet would look
+# like it was still reporting, frozen at its last value.
+STALE_AFTER_S = 10.0
+
+# How often to try reopening a device that was lost while running.
+RECONNECT_INTERVAL_S = 3.0
 
 # Discharge current magnitude (amps) that starts the drive elapsed timer.
 # Overridable with --drive-start-current-a.
@@ -352,6 +376,42 @@ def _process_reading(components, raw_frame, transport, log_prefix):
     _commit_sent(components, reading, event_type, seq, log_prefix, time.time() - t0)
 
 
+def _read_with_reconnect(*, reader, open_reader, stop_event, log_prefix,
+                         on_frame, on_lost):
+    """Body of every reader thread: pass each read_frame() result to
+    on_frame. If the device fails (e.g. its USB cable is pulled), call
+    on_lost and keep trying to reopen it until it comes back."""
+    try:
+        while not stop_event.is_set():
+            try:
+                if reader is None:
+                    reader = open_reader()
+                    print(f"[{log_prefix}] Device reopened", flush=True)
+                frame = reader.read_frame()
+            except Exception as exc:
+                on_lost()
+                if reader is not None:
+                    print(f"[{log_prefix}] Device lost, retrying every "
+                          f"{RECONNECT_INTERVAL_S:.0f}s: {exc}", flush=True)
+                    if not isinstance(exc, (OSError, RuntimeError, TermiosError)):
+                        # Not a hardware error, so probably a bug.
+                        traceback.print_exc()
+                    try:
+                        reader.close()
+                    except Exception:
+                        pass  # already gone
+                    reader = None
+                stop_event.wait(RECONNECT_INTERVAL_S)
+                continue
+            on_frame(frame)
+    except Exception:
+        print(f"[{log_prefix}] Reader thread crashed:\n{traceback.format_exc()}",
+              flush=True)
+    finally:
+        if reader is not None:
+            reader.close()
+
+
 def _run_threads(reader_target, transmit_target, stop_event, log_prefix):
     rt = threading.Thread(target=reader_target, name=f"{log_prefix}-reader", daemon=True)
     tt = threading.Thread(target=transmit_target, name=f"{log_prefix}-tx", daemon=True)
@@ -380,28 +440,30 @@ def _run_threads(reader_target, transmit_target, stop_event, log_prefix):
 #                  (pkt1) are throttled per-slot to STATUS_MIN_INTERVAL_S.
 # ─────────────────────────────────────────────────────────────────────────────
 
-def run_can_sender(*, reader, streams, transport, log_prefix="can"):
+def run_can_sender(*, reader, open_reader, streams, transport, log_prefix="can"):
     """Multi-stream CAN sender using a latest-value cache + timed TX thread."""
 
-    # cache[(kind, can_id)] = raw_frame dict (overwritten on every new frame)
+    # cache[(kind, can_id)] = (raw_frame, time received), overwritten on
+    # every new frame
     cache = {}
     cache_lock = threading.Lock()
     stop_event = threading.Event()
 
     def _reader_thread():
-        try:
-            while not stop_event.is_set():
-                result = reader.read_frame()
-                if result is None:
-                    continue
-                kind, raw_frame = result
-                can_id = raw_frame.get("can_id")
-                with cache_lock:
-                    cache[(kind, can_id)] = raw_frame
-        except Exception:
-            print(f"[{log_prefix}] Reader thread crashed:\n{traceback.format_exc()}", flush=True)
-        finally:
-            reader.close()
+        def on_frame(result):
+            if result is None:
+                return
+            kind, raw_frame = result
+            with cache_lock:
+                cache[(kind, raw_frame.get("can_id"))] = (raw_frame, time.monotonic())
+
+        def on_lost():
+            with cache_lock:
+                cache.clear()
+
+        _read_with_reconnect(reader=reader, open_reader=open_reader,
+                             stop_event=stop_event, log_prefix=log_prefix,
+                             on_frame=on_frame, on_lost=on_lost)
 
     def _transmit_thread():
         # Rotating start position into the (stable-order) cache keys, so a
@@ -430,8 +492,11 @@ def run_can_sender(*, reader, streams, transport, log_prefix="can"):
             while not stop_event.is_set():
                 time.sleep(CAN_SAMPLE_INTERVAL)
 
+                # Leave out boards that have gone quiet (see STALE_AFTER_S).
+                oldest = time.monotonic() - STALE_AFTER_S
                 with cache_lock:
-                    snapshot = dict(cache)
+                    snapshot = {key: frame for key, (frame, received) in cache.items()
+                                if received >= oldest}
 
                 keys = list(snapshot.keys())
                 n = len(keys)
@@ -532,7 +597,7 @@ def run_can_sender(*, reader, streams, transport, log_prefix="can"):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CACHED SINGLE-STREAM SENDER (BMV, BMS) — latest-value cache architecture
+# CACHED SINGLE-STREAM SENDER (BMV, BMS, RTD, GPS) — latest-value cache architecture
 #
 # A reader thread continuously updates a single-slot cache with the latest
 # frame, and a transmit thread wakes on its own schedule, checks whatever
@@ -543,11 +608,15 @@ def run_can_sender(*, reader, streams, transport, log_prefix="can"):
 # rather than working through a backlog of stale readings — during a
 # sharp acceleration that is the difference between sending the
 # peak-current sample and a stale one.
+#
+# A reading is only sent while it is fresh: once the device has been silent
+# for `stale_after` seconds, or is lost, sending stops until it returns.
 # ─────────────────────────────────────────────────────────────────────────────
 
 def run_cached_sender(
     *,
     reader,
+    open_reader,
     normalizer,
     policy,
     packet_builder,
@@ -560,6 +629,7 @@ def run_cached_sender(
     stats=None,
     log_prefix,
     sample_interval,
+    stale_after=STALE_AFTER_S,
 ):
     """Single-stream sender using a latest-value cache + timed TX thread.
 
@@ -567,7 +637,8 @@ def run_cached_sender(
     and peak tracking live there so they keep running even while the
     transmit thread is blocked inside send_hex(). `sink` runs in the
     transmit thread and should only stamp wire fields. `on_sent` fires
-    after a send the transport accepted."""
+    after a send the transport accepted. `open_reader` makes a new reader
+    after the device is lost."""
 
     cache = {}
     cache_lock = threading.Lock()
@@ -588,34 +659,37 @@ def run_cached_sender(
     def _reader_thread():
         got_first_frame = False
         last_report = time.monotonic()
-        try:
-            while not stop_event.is_set():
-                raw_frame = reader.read_frame()
-                if raw_frame is None:
-                    now = time.monotonic()
-                    if now - last_report >= 5.0:
-                        print(f"[{log_prefix}] Reader alive, still waiting for a "
-                              f"complete frame (read_frame() returned None)",
-                              flush=True)
-                        last_report = now
-                    continue
-                if not got_first_frame:
-                    print(f"[{log_prefix}] First frame received: "
-                          f"{raw_frame}", flush=True)
-                    got_first_frame = True
-                with cache_lock:
-                    cache["latest"] = raw_frame
-                if reader_sink is not None:
-                    try:
-                        reader_sink(normalizer(raw_frame, device_id))
-                    except Exception:
-                        print(f"[{log_prefix}] reader sink failed:\n"
-                              f"{traceback.format_exc()}", flush=True)
-        except Exception:
-            print(f"[{log_prefix}] Reader thread crashed:\n{traceback.format_exc()}",
-                  flush=True)
-        finally:
-            reader.close()
+
+        def on_frame(raw_frame):
+            nonlocal got_first_frame, last_report
+            if raw_frame is None:
+                now = time.monotonic()
+                if now - last_report >= 5.0:
+                    print(f"[{log_prefix}] Reader alive, still waiting for a "
+                          f"complete frame (read_frame() returned None)",
+                          flush=True)
+                    last_report = now
+                return
+            if not got_first_frame:
+                print(f"[{log_prefix}] First frame received: "
+                      f"{raw_frame}", flush=True)
+                got_first_frame = True
+            with cache_lock:
+                cache["latest"] = (raw_frame, time.monotonic())
+            if reader_sink is not None:
+                try:
+                    reader_sink(normalizer(raw_frame, device_id))
+                except Exception:
+                    print(f"[{log_prefix}] reader sink failed:\n"
+                          f"{traceback.format_exc()}", flush=True)
+
+        def on_lost():
+            with cache_lock:
+                cache.clear()
+
+        _read_with_reconnect(reader=reader, open_reader=open_reader,
+                             stop_event=stop_event, log_prefix=log_prefix,
+                             on_frame=on_frame, on_lost=on_lost)
 
     def _transmit_thread():
         checks = 0
@@ -624,14 +698,22 @@ def run_cached_sender(
             while not stop_event.is_set():
                 time.sleep(sample_interval)
                 with cache_lock:
-                    raw_frame = cache.get("latest")
+                    raw_frame, received = cache.get("latest", (None, 0.0))
                 checks += 1
-                if raw_frame is not None:
+                stale = (raw_frame is not None
+                         and time.monotonic() - received > stale_after)
+                if raw_frame is not None and not stale:
                     # _process_reading itself prints "Sent ..." on success.
                     _process_reading(components, raw_frame, transport, log_prefix)
                 now = time.monotonic()
                 if now - last_report >= 5.0:
-                    cache_state = "has data" if raw_frame is not None else "EMPTY"
+                    if raw_frame is None:
+                        cache_state = "EMPTY"
+                    elif stale:
+                        cache_state = (f"STALE (no new data for "
+                                       f"{now - received:.0f}s, not sending)")
+                    else:
+                        cache_state = "has data"
                     print(f"[{log_prefix}] Transmit thread alive: "
                           f"{checks} cache checks in last interval, cache is {cache_state}",
                           flush=True)
@@ -730,7 +812,10 @@ class PriorityLockedTransport:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_bmv_sender_components(args):
-    reader = BMVReader(args.bmv_port, args.bmv_baud)
+    def open_reader():
+        return BMVReader(args.bmv_port, args.bmv_baud)
+
+    reader = open_reader()
     policy = BMVTransmitPolicy(
         voltage_delta_mv=args.voltage_delta_mv,
         current_delta_ma=args.current_delta_ma,
@@ -770,6 +855,7 @@ def build_bmv_sender_components(args):
 
     return {
         "reader": reader,
+        "open_reader": open_reader,
         "normalizer": normalize_bmv_frame,
         "policy": policy,
         "packet_builder": build_bmv_packet,
@@ -789,12 +875,15 @@ def build_bms_sender_components(args):
     from BMS.bms_normalizer import normalize_bms_frame
     from BMS.bms_reader import EG4ModbusReader
 
-    reader = EG4ModbusReader(
-        args.bms_port,
-        baud=args.bms_baud,
-        address=args.bms_address,
-        poll_interval=args.bms_poll_seconds,
-    )
+    def open_reader():
+        return EG4ModbusReader(
+            args.bms_port,
+            baud=args.bms_baud,
+            address=args.bms_address,
+            poll_interval=args.bms_poll_seconds,
+        )
+
+    reader = open_reader()
     policy = GenericTransmitPolicy(
         deltas={
             # SOC first: every whole-percent change goes out immediately.
@@ -829,6 +918,7 @@ def build_bms_sender_components(args):
 
     return {
         "reader": reader,
+        "open_reader": open_reader,
         "normalizer": normalize_bms_frame,
         "policy": policy,
         "packet_builder": build_bms_packet,
@@ -839,6 +929,7 @@ def build_bms_sender_components(args):
         "stats": TxStats("bms"),
         "priority": PRIORITY_BMS,
         "sample_interval": BMS_SAMPLE_INTERVAL,
+        "stale_after": max(STALE_AFTER_S, 3 * args.bms_poll_seconds),
     }
 
 
@@ -847,11 +938,14 @@ def build_can_sender_components(args):
     from CAN.can_normalizer import default_id_to_kind, normalize_mppt_frame
     from CAN.can_reader import CANReader
 
-    reader = CANReader(
-        interface=args.can_interface,
-        bitrate=args.can_bitrate,
-        id_to_kind=default_id_to_kind(),
-    )
+    def open_reader():
+        return CANReader(
+            interface=args.can_interface,
+            bitrate=args.can_bitrate,
+            id_to_kind=default_id_to_kind(),
+        )
+
+    reader = open_reader()
 
     mppt_policy = GenericTransmitPolicy(
         deltas={
@@ -867,6 +961,7 @@ def build_can_sender_components(args):
 
     return {
         "reader": reader,
+        "open_reader": open_reader,
         "log_prefix": "can",
         "streams": {
             "mppt": {
@@ -888,13 +983,16 @@ def build_rtd_sender_components(args):
     from RTD.max31865_reader import MAX31865Reader
     from RTD.rtd_normalizer import normalize_rtd_frame
 
-    reader = MAX31865Reader(
-        bus=args.rtd_spi_bus,
-        device=args.rtd_spi_device,
-        wires=args.rtd_wires,
-        filter_hz=args.rtd_filter_hz,
-        poll_interval=args.rtd_poll_seconds,
-    )
+    def open_reader():
+        return MAX31865Reader(
+            bus=args.rtd_spi_bus,
+            device=args.rtd_spi_device,
+            wires=args.rtd_wires,
+            filter_hz=args.rtd_filter_hz,
+            poll_interval=args.rtd_poll_seconds,
+        )
+
+    reader = open_reader()
     policy = GenericTransmitPolicy(
         deltas={
             "motor_temp_c": args.rtd_temp_delta_c,
@@ -908,6 +1006,7 @@ def build_rtd_sender_components(args):
 
     return {
         "reader": reader,
+        "open_reader": open_reader,
         "normalizer": normalize_rtd_frame,
         "policy": policy,
         "packet_builder": build_rtd_packet,
@@ -917,6 +1016,42 @@ def build_rtd_sender_components(args):
         "stats": TxStats("rtd"),
         "priority": PRIORITY_RTD,
         "sample_interval": RTD_SAMPLE_INTERVAL,
+        "stale_after": max(STALE_AFTER_S, 3 * args.rtd_poll_seconds),
+    }
+
+
+def build_gps_sender_components(args):
+    """Vehicle speed from a USB GPS mouse: one NMEA RMC sentence a second."""
+    from GPS.gps_normalizer import normalize_gps_frame
+    from GPS.gps_reader import GPSReader
+
+    def open_reader():
+        return GPSReader(args.gps_port, args.gps_baud)
+
+    reader = open_reader()
+    policy = GenericTransmitPolicy(
+        deltas={
+            "speed_mph": args.gps_speed_delta_mph,
+            # Gaining or losing the satellite fix is news.
+            "fix":       1,
+        },
+        event_type_change=EventType.DELTA_UPDATE,
+        event_type_heartbeat=EventType.HEARTBEAT,
+        heartbeat_seconds=args.gps_heartbeat_seconds,
+    )
+
+    return {
+        "reader": reader,
+        "open_reader": open_reader,
+        "normalizer": normalize_gps_frame,
+        "policy": policy,
+        "packet_builder": build_gps_packet,
+        "device_id": args.gps_device_id,
+        "log_prefix": "gps",
+        "reader_sink": lambda r: write_telemetry_csv(args.csv_path_gps, r),
+        "stats": TxStats("gps"),
+        "priority": PRIORITY_GPS,
+        "sample_interval": GPS_SAMPLE_INTERVAL,
     }
 
 
@@ -925,13 +1060,14 @@ SOURCES = {
     "bmv": (build_bmv_sender_components, run_cached_sender),
     "bms": (build_bms_sender_components, run_cached_sender),
     "rtd": (build_rtd_sender_components, run_cached_sender),
+    "gps": (build_gps_sender_components, run_cached_sender),
     "can": (build_can_sender_components, run_can_sender),
 }
 
 # What `--device all` opens. CAN is left out: nothing on the car uses the
 # bus any more and the CAN hat has been removed, so it's only tried with an
 # explicit `--device can`.
-ALL_SOURCES = ("bmv", "bms", "rtd")
+ALL_SOURCES = ("bmv", "bms", "rtd", "gps")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1022,6 +1158,18 @@ def build_parser():
                         help="RTD: motor temperature change to trigger transmit (C)")
     parser.add_argument("--rtd-heartbeat-seconds", type=int, default=DEFAULT_RTD_HEARTBEAT_SECONDS)
 
+    # GPS (u-blox USB GPS mouse)
+    parser.add_argument("--gps-port", default=None,
+                        help="GPS serial device (default: find a u-blox GPS by its USB ID)")
+    parser.add_argument("--gps-baud", type=int, default=DEFAULT_GPS_BAUD)
+    parser.add_argument("--gps-device-id", type=int, default=DEFAULT_GPS_DEVICE_ID,
+                        help="Telemetry device id for the GPS")
+    parser.add_argument("--csv-path-gps", default=DEFAULT_CSV_PATH_GPS,
+                        help="CSV output path for GPS data")
+    parser.add_argument("--gps-speed-delta-mph", type=float, default=0.5,
+                        help="GPS: speed change to trigger transmit (mph)")
+    parser.add_argument("--gps-heartbeat-seconds", type=int, default=DEFAULT_GPS_HEARTBEAT_SECONDS)
+
     # LoRa (radio settings default to LORA/radio_config.py, shared with the receiver)
     parser.add_argument("--lora-port", default=DEFAULT_LORA_PORT, help="LoRa modem serial device")
     parser.add_argument("--lora-baud", type=int, default=DEFAULT_LORA_BAUD, help="LoRa modem baud rate")
@@ -1065,8 +1213,8 @@ def _open_sources(args):
                   f"{traceback.format_exc()}", flush=True)
     if not opened:
         raise RuntimeError(
-            "No telemetry sources available. Check --bmv-port, --bms-port "
-            "and --rtd-spi-device, or run with an explicit --device."
+            "No telemetry sources available. Check --bmv-port, --bms-port, "
+            "--rtd-spi-device and --gps-port, or run with an explicit --device."
         )
     return opened
 

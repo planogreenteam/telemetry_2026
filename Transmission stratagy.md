@@ -1,5 +1,7 @@
 # Transmission Strategy
 
+> **Historical design note.** This is an early plan, kept for background. File names and details here don't match the current code. See [README.md](README.md) for how the system works now.
+
 ## Goal
 
 Create one consistent path for telemetry data:

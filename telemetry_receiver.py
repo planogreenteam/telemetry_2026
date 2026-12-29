@@ -22,6 +22,7 @@ if sys.platform == "win32":
 from BMS.bms_handler import format_bms_packet
 from BMV.bmv_handler import format_bmv_packet
 from CAN.can_handler import format_mppt_packet
+from GPS.gps_handler import format_gps_packet
 from LORA import radio_config as radio
 from LORA.lora_transport import LoRaTransport, extract_hex_payload
 from RTD.rtd_handler import format_rtd_packet
@@ -554,6 +555,7 @@ DEFAULT_INFLUX_BUCKET_CAN = os.getenv("INFLUX_BUCKET_CAN", "CAN-data")
 # RS485 BMS data (EG4 LL-S) gets its own bucket.
 DEFAULT_INFLUX_BUCKET_BMS = os.getenv("INFLUX_BUCKET_BMS", "BMS-data")
 DEFAULT_INFLUX_BUCKET_RTD = os.getenv("INFLUX_BUCKET_RTD", "RTD-data")
+DEFAULT_INFLUX_BUCKET_GPS = os.getenv("INFLUX_BUCKET_GPS", "GPS-data")
 DEFAULT_INFLUX_MEASUREMENT = os.getenv("INFLUX_MEASUREMENT", "telemetry")
 
 
@@ -587,6 +589,7 @@ def build_handlers(_args):
         MsgType.MPPT: format_mppt_packet,
         MsgType.BMS:  format_bms_packet,
         MsgType.RTD:  format_rtd_packet,
+        MsgType.GPS:  format_gps_packet,
     }
 
 
@@ -622,6 +625,7 @@ def build_influx_writer(args):
         MsgType.MPPT: args.influx_bucket_can,
         MsgType.BMS:  args.influx_bucket_bms,
         MsgType.RTD:  args.influx_bucket_rtd,
+        MsgType.GPS:  args.influx_bucket_gps,
     }
 
     return InfluxWriter(
@@ -693,6 +697,8 @@ def build_parser():
                         help="InfluxDB bucket for BMS packets (env: INFLUX_BUCKET_BMS)")
     parser.add_argument("--influx-bucket-rtd", default=DEFAULT_INFLUX_BUCKET_RTD,
                         help="InfluxDB bucket for RTD temperature packets (env: INFLUX_BUCKET_RTD)")
+    parser.add_argument("--influx-bucket-gps", default=DEFAULT_INFLUX_BUCKET_GPS,
+                        help="InfluxDB bucket for GPS speed packets (env: INFLUX_BUCKET_GPS)")
     parser.add_argument("--influx-measurement", default=DEFAULT_INFLUX_MEASUREMENT,
                         help="InfluxDB measurement name (env: INFLUX_MEASUREMENT)")
     return parser

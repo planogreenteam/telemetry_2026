@@ -27,6 +27,7 @@ fi
   --hidden-import BMS.bms_handler \
   --hidden-import BMV.bmv_handler \
   --hidden-import CAN.can_handler \
+  --hidden-import GPS.gps_handler \
   --hidden-import LORA.radio_config \
   --hidden-import LORA.lora_transport \
   --hidden-import RTD.rtd_handler \
@@ -47,6 +48,8 @@ fi
   --hidden-import BMV.bmv_reader \
   --hidden-import CAN.can_normalizer \
   --hidden-import CAN.can_reader \
+  --hidden-import GPS.gps_normalizer \
+  --hidden-import GPS.gps_reader \
   --hidden-import LORA.radio_config \
   --hidden-import LORA.lora_transport \
   --hidden-import RTD.max31865_reader \
