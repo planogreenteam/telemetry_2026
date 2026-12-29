@@ -1,5 +1,7 @@
 # Event-Driven Strategy for Telemetry
 
+> **Historical design note.** This is an early plan, kept for background. File names and details here don't match the current code. See [README.md](README.md) for how the system works now.
+
 ## Goal
 
 Convert the telemetry system from blocking per-device loops into a shared event-driven architecture that can handle multiple concurrent sources such as:

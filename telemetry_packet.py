@@ -3,7 +3,7 @@
 
 Header (14 bytes, big-endian):
     u8   protocol version
-    u8   msg_type (1=BMV, 2=MPPT, 3=BMS, 4=RTD)
+    u8   msg_type (1=BMV, 2=MPPT, 3=BMS, 4=RTD, 5=GPS)
     u8   event_type
     u8   device_id
     u16  seq
@@ -29,9 +29,10 @@ from typing import NamedTuple
 # by-name scale table gave BMS battery_current_a the MPPT x2000 scale,
 # clamping it at +/-16.4 A). Sender and receiver must be updated together.
 #
-# RTD (msg_type 4) was added without a version bump: it is a new msg_type,
-# not a change to an existing layout, so a receiver that predates it still
-# decodes BMV/MPPT/BMS and only logs the RTD packets as undecodable.
+# RTD (msg_type 4) and GPS (msg_type 5) were added without a version bump:
+# they are new msg_types, not changes to an existing layout, so a receiver
+# that predates them still decodes the others and only logs these packets as
+# undecodable.
 PROTOCOL_VERSION = 3
 CRC_FORMAT = ">H"
 HEADER_FORMAT = ">BBBBHIH"
@@ -44,6 +45,7 @@ class MsgType(IntEnum):
     MPPT = 2
     BMS  = 3
     RTD  = 4
+    GPS  = 5
 
 
 class EventType(IntEnum):
@@ -208,11 +210,31 @@ RTD_FIELD_LAYOUT = (
 )
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# GPS field layout — vehicle speed from a u-blox USB GPS mouse (see GPS/)
+#
+# speed_mph is u16 x100 (0.01 mph). Without a satellite fix only fix=0 is
+# sent. speed_kmh is not on the wire: decode_packet() derives it from
+# speed_mph (see DERIVED_FIELDS).
+# ─────────────────────────────────────────────────────────────────────────────
+
+class GPSField(IntEnum):
+    SPEED_MPH = 1 << 0
+    FIX       = 1 << 1
+
+
+GPS_FIELD_LAYOUT = (
+    WireField(GPSField.SPEED_MPH, "speed_mph", ">H", 100),
+    WireField(GPSField.FIX,       "fix",       ">B"),
+)
+
+
 _LAYOUTS = {
     MsgType.BMV:  BMV_FIELD_LAYOUT,
     MsgType.MPPT: MPPT_FIELD_LAYOUT,
     MsgType.BMS:  BMS_FIELD_LAYOUT,
     MsgType.RTD:  RTD_FIELD_LAYOUT,
+    MsgType.GPS:  GPS_FIELD_LAYOUT,
 }
 
 
@@ -221,6 +243,9 @@ _LAYOUTS = {
 DERIVED_FIELDS = {
     MsgType.RTD: (
         ("motor_temp_f", "motor_temp_c", lambda c: round(c * 9 / 5 + 32, 2)),
+    ),
+    MsgType.GPS: (
+        ("speed_kmh", "speed_mph", lambda mph: round(mph * 1.609344, 2)),
     ),
 }
 
@@ -347,6 +372,12 @@ def build_bms_packet(normalized, event_type, seq):
 def build_rtd_packet(normalized, event_type, seq):
     return _build_typed_packet(
         normalized, event_type, seq, MsgType.RTD, RTD_FIELD_LAYOUT, "rtd"
+    )
+
+
+def build_gps_packet(normalized, event_type, seq):
+    return _build_typed_packet(
+        normalized, event_type, seq, MsgType.GPS, GPS_FIELD_LAYOUT, "gps"
     )
 
 

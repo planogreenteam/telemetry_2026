@@ -37,6 +37,7 @@ CSV_COLUMNS = {
         "motor_temp_c", "motor_temp_f", "resistance_ohm", "raw_code", "fault",
         "fault_name",
     ),
+    "gps": ("speed_mph", "speed_kmh", "fix"),
 }
 
 
